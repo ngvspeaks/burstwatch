@@ -1,11 +1,19 @@
 package dev.burstwatch.cli;
 
 import dev.burstwatch.generate.SyntheticLogGenerator;
+import dev.burstwatch.io.CsvLogParser;
 import dev.burstwatch.io.CsvLogWriter;
+import dev.burstwatch.io.LogFormatException;
 import dev.burstwatch.model.LogEvent;
+import dev.burstwatch.report.Analysis;
+import dev.burstwatch.report.Analyzer;
+import dev.burstwatch.report.JsonReport;
+import dev.burstwatch.report.TextReport;
+import dev.burstwatch.rules.Thresholds;
 
 import java.io.IOException;
 import java.io.PrintStream;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.List;
 
@@ -16,7 +24,10 @@ public final class Main {
 
     private static final String USAGE = """
             usage:
-              burstwatch generate <out.csv> [seed]   write a synthetic demo log (default seed 42)
+              burstwatch generate <out.csv> [seed]
+                  write a synthetic demo log (default seed 42)
+              burstwatch analyze <log.csv> [--json] [--thresholds <file.properties>]
+                  rank sources by the rules they trigger
             """;
 
     public static void main(String[] args) {
@@ -31,17 +42,17 @@ public final class Main {
         try {
             return switch (args[0]) {
                 case "generate" -> generate(args, out, err);
+                case "analyze" -> analyze(args, out, err);
                 case "-h", "--help", "help" -> {
                     out.print(USAGE);
                     yield 0;
                 }
-                default -> {
-                    err.println("unknown command: " + args[0]);
-                    err.print(USAGE);
-                    yield 2;
-                }
+                default -> usage(err, "unknown command: " + args[0]);
             };
-        } catch (IOException e) {
+        } catch (NoSuchFileException e) {
+            err.println("error: file not found: " + e.getFile());
+            return 1;
+        } catch (IOException | LogFormatException | IllegalArgumentException e) {
             err.println("error: " + e.getMessage());
             return 1;
         }
@@ -49,16 +60,14 @@ public final class Main {
 
     private static int generate(String[] args, PrintStream out, PrintStream err) throws IOException {
         if (args.length < 2 || args.length > 3) {
-            err.print(USAGE);
-            return 2;
+            return usage(err, null);
         }
         long seed = DEFAULT_SEED;
         if (args.length == 3) {
             try {
                 seed = Long.parseLong(args[2]);
             } catch (NumberFormatException e) {
-                err.println("seed must be a whole number: " + args[2]);
-                return 2;
+                return usage(err, "seed must be a whole number: " + args[2]);
             }
         }
         List<LogEvent> events = SyntheticLogGenerator.generate(seed);
@@ -66,5 +75,47 @@ public final class Main {
         new CsvLogWriter().write(file, events);
         out.printf("wrote %d synthetic events to %s (seed %d)%n", events.size(), file, seed);
         return 0;
+    }
+
+    private static int analyze(String[] args, PrintStream out, PrintStream err) throws IOException {
+        Path log = null;
+        Path thresholdsFile = null;
+        boolean json = false;
+        for (int i = 1; i < args.length; i++) {
+            switch (args[i]) {
+                case "--json" -> json = true;
+                case "--thresholds" -> {
+                    if (++i >= args.length) {
+                        return usage(err, "--thresholds needs a file");
+                    }
+                    thresholdsFile = Path.of(args[i]);
+                }
+                default -> {
+                    if (args[i].startsWith("--") || log != null) {
+                        return usage(err, "unexpected argument: " + args[i]);
+                    }
+                    log = Path.of(args[i]);
+                }
+            }
+        }
+        if (log == null) {
+            return usage(err, "missing log file");
+        }
+        Thresholds thresholds = thresholdsFile == null ? Thresholds.defaults() : Thresholds.load(thresholdsFile);
+        Analysis analysis = new Analyzer(thresholds).analyze(new CsvLogParser().parse(log));
+        if (json) {
+            new JsonReport().print(analysis, out);
+        } else {
+            new TextReport().print(analysis, out);
+        }
+        return 0;
+    }
+
+    private static int usage(PrintStream err, String problem) {
+        if (problem != null) {
+            err.println(problem);
+        }
+        err.print(USAGE);
+        return 2;
     }
 }
